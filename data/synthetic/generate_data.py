@@ -11,7 +11,7 @@ from sklearn.cluster import KMeans
 from scipy.stats import t as t_dist
 
 generate_num_exp = False
-#not_fix_testset = True  # 设置是否固定测试集
+#not_fix_testset = True  # Control whether the test partition is fixed
 not_fix_testset = True
 
 num_exp = 100
@@ -29,7 +29,7 @@ outcomenoise = 1.0
 noise_scale = float(sys.argv[2])
 A_noise_scale = outcomenoise = noise_scale
 binary = False
-normalize = True  # 默认开启归一化
+normalize = True  # Normalize generated variables by default
 normalize_exceptY = False
 onlyVMA = True
 XdependA = True
@@ -48,8 +48,8 @@ normal_outcome_coef = 0
 for i in range(n):
     normal_outcome_coef += gamma ** i
 julei = False
-save_scaler = True  # 添加save_scaler参数
-last_rate = 0.05  # 添加last_rate参数
+save_scaler = True  # Persist the fitted outcome scaler with the dataset
+last_rate = 0.05  # Fraction of terminal time steps used for outcome generation
 
 act_fn = lambda x: x
 if nl_fn == 'sigmoid':
@@ -147,28 +147,28 @@ def generate_outcome_batch(X_all, T, M_all, A_all, coefs_xy, coefs_ty, coefs_my,
     outcome_1_2 = np.zeros(batch_size)
     outcome_1_3 = np.zeros(batch_size)
     
-    # 计算开始时间步
+    # Determine the first time step included in outcome generation
     start_t = virtual_num_steps if virtual_num_steps > 0 else 0
-    # 根据last_rate计算实际使用的时间步范围
+    # Restrict the outcome window according to last_rate
     actual_start_t = max(start_t, int(n - n * last_rate))
     
     if nonlinear_outcome:
         mask = (T == 1).flatten()
-        for t in range(actual_start_t, n):  # 从actual_start_t开始遍历到最后
+        for t in range(actual_start_t, n):  # Iterate from actual_start_t through the terminal step
             decay = gamma ** (n - t - 1)
-            # 对T=1的样本使用非线性计算
+            # Use a quadratic response for treated samples
             decay = 1
             if np.any(mask):
                 outcome[mask] += decay * (np.dot(X_all[mask, t] ** 2, coefs_xy) + 
                                        np.dot(M_all[mask, t] ** 2, coefs_my) + 
                                        np.dot(A_all[mask, t] ** 2, coefs_ay)).flatten()
-            # 对T=0的样本使用线性计算
+            # Use a linear response for control samples
             if np.any(~mask):
                 outcome[~mask] += decay * (np.dot(X_all[~mask, t], coefs_xy) + 
                                         np.dot(M_all[~mask, t], coefs_my) + 
                                         np.dot(A_all[~mask, t], coefs_ay)).flatten()
     else:
-        for t in range(actual_start_t, n):  # 从actual_start_t开始遍历到最后
+        for t in range(actual_start_t, n):  # Iterate from actual_start_t through the terminal step
             decay = gamma ** (n - t - 1)
             if normaloutcome:
                 outcome += decay * (np.dot(X_all[:, t], coefs_xy) + 
@@ -202,9 +202,9 @@ def generate_outcome_batch(X_all, T, M_all, A_all, coefs_xy, coefs_ty, coefs_my,
         outcome_3 += np.random.normal(scale=noise_scale * (n * 0.1), size=batch_size)
         outcome += outcome_3
     if sanjieju:
-        # 增: 计算V和M的波动性作为S
-        VM_combined = np.concatenate([M_all, A_all], axis=2)  # 合并V和M
-        VM_reshaped = np.mean(VM_combined, axis=2)  # 对最后一维取平均
+        # Derive S from temporal variation in M and A
+        VM_combined = np.concatenate([M_all, A_all], axis=2)  # Concatenate M and A features
+        VM_reshaped = np.mean(VM_combined, axis=2)  # Average over the feature dimension
         mean_S = np.power(
             np.abs(VM_reshaped - np.mean(VM_reshaped, axis=1, keepdims=True)), 
             3
@@ -219,9 +219,9 @@ def generate_outcome_batch(X_all, T, M_all, A_all, coefs_xy, coefs_ty, coefs_my,
         print("T_true_outcome", T_true[:10], T_true.shape, np.mean(T_true), np.std(T_true))
 
     if julei and cluster_labels is not None and cluster_coeffs is not None:
-        # 获取每个样本对应的系数
+        # Assign the coefficient associated with each sample's cluster
         sample_coeffs = cluster_coeffs[cluster_labels]
-        # 只对T_true = 1的样本应用系数调整
+        # Apply cluster-specific scaling only to samples with T_true = 1
         outcome_3 = np.zeros_like(outcome)
         mask = (T_true.flatten() == 1)
         outcome_3[mask] = outcome[mask] * (1 + sample_coeffs[mask])
@@ -231,7 +231,7 @@ def generate_outcome_batch(X_all, T, M_all, A_all, coefs_xy, coefs_ty, coefs_my,
         for i in range(len(cluster_coeffs)):
             cluster_mask = (cluster_labels == i) & mask
             cluster_size = np.sum(cluster_mask)
-            if cluster_size > 0:  # 只打印有T=1样本的类别统计信息
+            if cluster_size > 0:  # Report statistics only for clusters containing treated samples
                 print(f"Cluster {i} (coeff {cluster_coeffs[i]}): {cluster_size} T=1 samples")
                 print(f"Mean outcome in cluster {i}: {np.mean(outcome[cluster_mask])}")
     
@@ -241,7 +241,7 @@ def generate_outcome_batch(X_all, T, M_all, A_all, coefs_xy, coefs_ty, coefs_my,
     return act_fn(outcome), outcome_1, outcome_2, outcome_3, outcome_1_1, outcome_1_2, outcome_1_3
 
 def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise_scale, num_samples, binary=False, normalize=True):
-    # 生成系数
+    # Sample the data-generating coefficients
     np.random.seed(seed - 1)
     coefs_xx = generate_stable_matrix(m_x)
     coefs_xt = np.random.normal(size=(m_x, m_t))
@@ -257,7 +257,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     coefs_tx = np.random.normal(size=(m_t, m_x))
     coefs_en = np.random.normal(size=(m_a+m_m+m_v, m_a+m_m+m_v))
 
-    # 初始化数据存储
+    # Allocate arrays for the longitudinal variables
     X = get_initial_latent(m_x, num_samples, seed, dep)
     X_all = np.zeros((num_samples, n, m_x))
     T_all = np.zeros((num_samples, n))
@@ -265,7 +265,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     M_all = np.zeros((num_samples, n, m_m))
     A_all = np.zeros((num_samples, n, m_a))
     
-    # 第一步：生成所有X和T
+    # Step 1: Generate the latent-state and treatment sequences
     print("Step 1: Generating X and T sequences...")
     X_current = X.copy()
     for i in tqdm(range(n)):
@@ -275,7 +275,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         T_all[:, i] = T.flatten()
         X_current = update_latent_batch(X_current, T, coefs_tx, coefs_xx, noise_scale, new_seed)
     
-    # 第二步：对所有X进行归一化
+    # Step 2: Standardize the latent-state sequence
     print("Step 2: Normalizing X...")
     if normalize:
         x_scaler = StandardScaler()
@@ -284,7 +284,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         X_all = X_all_normalized.reshape(num_samples, n, m_x)
     
 
-    # 第三步：使用归一化后的X生成VMA
+    # Step 3: Generate V, M, and A from the standardized latent states
     print("Step 3: Generating V, M, A sequences...")
     for i in tqdm(range(n)):
         new_seed = seed * n * 10 + i
@@ -296,7 +296,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         M_all[:, i] = M
         A_all[:, i] = A
     
-    # 第四步：对VMA进行整体归一化
+    # Step 4: Standardize V, M, and A jointly across samples and time steps
     print("Step 4: Normalizing V, M, A...")
     if normalize:
         v_scaler = StandardScaler()
@@ -311,7 +311,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         M_all = m_scaler.fit_transform(M_all_reshaped).reshape(num_samples, n, m_m)
         A_all = a_scaler.fit_transform(A_all_reshaped).reshape(num_samples, n, m_a)
     
-    # 第五步：生成outcome
+    # Step 5: Generate factual outcomes
     print("Step 5: Generating outcomes...")
     
     cluster_labels = None
@@ -319,18 +319,18 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     kmeans = None
     
     if julei:
-        # 在生成outcome之前，对S进行聚类
+        # Cluster surrogate representations before outcome generation
         print("Clustering surrogate variables...")
-        # 修改：合并M和A作为surrogate，而不是V和M
+        # Construct surrogate representations by concatenating M and A
         S_combined = np.concatenate([M_all, A_all], axis=2)  # shape: [num_samples, n, m_m+m_a]
-        S_mean = np.mean(S_combined, axis=1)  # 对时间维度取平均，shape: [num_samples, m_m+m_a]
+        S_mean = np.mean(S_combined, axis=1)  # Temporal mean; shape: [num_samples, m_m+m_a]
         
-        # 使用KMeans进行聚类
+        # Fit the K-means clustering model
         n_clusters = 5
         kmeans = KMeans(n_clusters=n_clusters, random_state=seed)
         cluster_labels = kmeans.fit_predict(S_mean)
         
-        # 定义每个类别的系数
+        # Specify the outcome coefficient for each cluster
         cluster_coeffs = np.array([-0.3, -0.15, 0, 0.15, 0.3])
         
     
@@ -338,11 +338,11 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         X_all, T_all[:, -1], M_all, A_all, coefs_xy, coefs_ty, coefs_my, coefs_ay, 
         T_all[:, virtual_num_steps], noise_scale, binary, gamma, 
         cluster_labels=cluster_labels, cluster_coeffs=cluster_coeffs,
-        kmeans_model=kmeans,  # 传入模型用于反事实计算
+        kmeans_model=kmeans,  # Reuse the fitted clusters for counterfactual outcomes
         seed=seed
     )
     
-    # 打印outcome统计信息
+    # Report statistics for the factual outcome components
     print("\nOutcome Components Statistics:")
     print(f"outcome_1 {outcome_1.shape}", np.mean(outcome_1), np.std(outcome_1))
     print(f"outcome_2 {outcome_2.shape}", np.mean(outcome_2), np.std(outcome_2))
@@ -351,7 +351,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     print(f"outcome_1_2 {outcome_1_2.shape}", np.mean(outcome_1_2), np.std(outcome_1_2))
     print(f"outcome_1_3 {outcome_1_3.shape}", np.mean(outcome_1_3), np.std(outcome_1_3))
     
-    # 第六步：生成反事实结果
+    # Step 6: Generate counterfactual outcomes
     print("\nStep 6: Generating counterfactuals...")
     def generate_counterfactual_with_scalers(X_initial, T_initial, kmeans_model=None, cluster_coeffs=None):
         X = X_initial
@@ -360,10 +360,10 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         A_cf_all = np.zeros((num_samples, n, m_a))
         T_cf_all = np.zeros((num_samples, n))
         
-        # 生成反事实序列
+        # Generate the counterfactual treatment and latent-state sequences
         for i in range(n):
             new_seed = seed * n * 10 + i
-            if i == virtual_num_steps:  # 在virtual_num_steps位置进行干预
+            if i == virtual_num_steps:  # Intervene on treatment at virtual_num_steps
                 T = 1 - T_initial
             else:
                 T = generate_treatment_batch(X, coefs_xt, noise_scale, new_seed)
@@ -372,12 +372,12 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
             T_cf_all[:, i] = T.flatten()
             X = update_latent_batch(X, T, coefs_tx, coefs_xx, noise_scale, new_seed)
         
-        # 使用相同的scaler归一化X
+        # Apply the previously fitted scaler to counterfactual latent states
         if normalize:
             X_cf_all_reshaped = X_cf_all.reshape(-1, m_x)
             X_cf_all = x_scaler.transform(X_cf_all_reshaped).reshape(num_samples, n, m_x)
         
-        # 生成并归一化VMA
+        # Generate and standardize the counterfactual M and A sequences
         for i in range(n):
             new_seed = seed * n * 10 + i
             M = generate_M_batch(X_cf_all[:, i], T_cf_all[:, i:i+1], coefs_xm, coefs_tm, noise_scale, new_seed)
@@ -392,7 +392,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         
         cluster_labels_cf = None
         if julei and kmeans_model is not None:
-            # 修改：对反事实的S进行聚类预测，使用M和A而不是V和M
+            # Assign counterfactual M/A surrogate representations to the fitted clusters
             S_cf_combined = np.concatenate([M_cf_all, A_cf_all], axis=2)
             S_cf_mean = np.mean(S_cf_combined, axis=1)
             cluster_labels_cf = kmeans_model.predict(S_cf_mean)
@@ -412,7 +412,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         cluster_coeffs if julei else None
     )
     
-    # 打印反事实outcome统计信息
+    # Report statistics for the counterfactual outcome components
     print("\nCounterfactual Outcome Components Statistics:")
     print(f"outcome_cf1 {outcome_cf1.shape}", np.mean(outcome_cf1), np.std(outcome_cf1))
     print(f"outcome_cf2 {outcome_cf2.shape}", np.mean(outcome_cf2), np.std(outcome_cf2))
@@ -421,7 +421,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     print(f"outcome_cf1_2 {outcome_cf1_2.shape}", np.mean(outcome_cf1_2), np.std(outcome_cf1_2))
     print(f"outcome_cf1_3 {outcome_cf1_3.shape}", np.mean(outcome_cf1_3), np.std(outcome_cf1_3))
     
-    # 对结果进行归一化
+    # Normalize factual and counterfactual outcomes with a jointly fitted scaler
     Y_all_original = Y_all.copy()
     Y_cf_all_original = Y_cf_all.copy()
     
@@ -458,7 +458,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
     print("Y_cf_all:", np.mean(Y_cf_all), np.std(Y_cf_all))
     print("tau_all:", np.mean(tau_all), np.std(tau_all))
 
-    # 生成S_flat
+    # Flatten the selected surrogate trajectories into model inputs
     if onlyVMA:
         S_flat = np.concatenate([
             V_all[:, virtual_num_steps:, :].reshape(num_samples, -1),
@@ -474,7 +474,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         ], axis=1)   
     
     
-    # 绘制分布图
+    # Visualize the estimated treatment-effect and outcome distributions
     plot_tau_density = True
     if plot_tau_density:
         density = gaussian_kde(tau_all)
@@ -516,7 +516,7 @@ def generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise
         plt.close()
     
     X_all = X_all[:, virtual_num_steps, :].squeeze()
-    # 打印统计信息
+    # Report generated-data dimensions and summary statistics
     print_stats = True
     if print_stats:
         print("\nData Statistics:")
@@ -576,21 +576,21 @@ def create_experiments(train_data, num_exp=5, exp_ratio=0.9, seed=None):
     return combined_experiments
 
 if __name__ == "__main__":
-    # 生成数据
+    # Generate the complete synthetic dataset
     full_data = generate_dataset(m_x, m_t, m_v, m_m, m_a, n, seed, dep, noise_scale, A_noise_scale, 
                                num_samples=10000, binary=binary, normalize=normalize)
     
     if generate_num_exp:
-        #创建实验数据
+        # Construct repeated experimental samples
         final_data = create_experiments(full_data, num_exp=num_exp, seed=seed)
     else:
         final_data = full_data
     
-    # 添加元数据
+    # Attach temporal and feature-dimension metadata
     metadata = {'m_x': m_x, 'm_v': m_v, 'm_m': m_m, 'm_a': m_a, 'num_timesteps': n - virtual_num_steps}
     final_data.update(metadata)
     
-    # 构建保存路径
+    # Encode the data-generating configuration in the output filename
     path = 'binary_' if binary else ''
     path += "v8_numexp{}_dep{}_n{}_x{}_v{}_m{}_a{}_noise_scale{}_A_noise_scale{}_vsteps{}".format(
         num_exp, dep, n - virtual_num_steps, m_x, m_v, m_m, m_a, noise_scale, A_noise_scale, virtual_num_steps
@@ -624,23 +624,23 @@ if __name__ == "__main__":
     #if outcomenoise:
     path += "_outcomenoise{}".format(outcomenoise)
         
-    # 保存数据
+    # Save the generated dataset
     if not os.path.exists('data/'):
         os.mkdir('data/')
         
     
     
     if not_fix_testset:
-        # 如果not_fix_testset为True，将所有数据保存在train文件中
+        # Store the complete dataset in one file for downstream random partitioning
         np.savez(f'data/train_data_{path}.npz', **final_data)
         print("\nData saved with path (not_fix_testset=True):", path)
     else:
-        # 如果not_fix_testset为False，按原来的方式分割并保存训练集和测试集
+        # Save separate training and test partitions
         split_index = int(0.8 * len(final_data['x']))
         train_data = {key: value[:split_index] for key, value in final_data.items() if isinstance(value, np.ndarray)}
         test_data = {key: value[split_index:] for key, value in final_data.items() if isinstance(value, np.ndarray)}
         
-        # 添加元数据到训练集和测试集
+        # Copy non-array metadata to both partitions
         for key, value in final_data.items():
             if not isinstance(value, np.ndarray):
                 train_data[key] = value

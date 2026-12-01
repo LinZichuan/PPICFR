@@ -14,7 +14,7 @@ from types import SimpleNamespace
 DEFAULT_CFG = './configs/default.yaml'
 DEFAULT_NEWS_CFG = './configs/NEWS/default.yaml'
 DEFAULT_IHDP_CFG = './configs/IHDP/default.yaml'
-DEFAULT_SYN_CFG = './configs/synthetic/default.yaml'
+DEFAULT_SYN_CFG = './configs/Synthetic/default.yaml'
 DEFAULT_REALWORLD_KNN_CFG = './configs/real_world_knn/default.yaml'
 DEFAULT_REALWORLD_PSM_CFG = './configs/real_world_psm/default.yaml'
 
@@ -57,7 +57,10 @@ def get_config(cfg_files, params=None):
 
     Returns:
         dict: A single, merged configuration dictionary.
-              Returns an empty dictionary if no valid files are found.
+
+    Raises:
+        FileNotFoundError: If a selected configuration file is missing.
+        ValueError: If a selected configuration file is not a valid YAML mapping.
     """
     if isinstance(cfg_files, str):
         return load_yaml(cfg_files)
@@ -74,19 +77,19 @@ def get_config(cfg_files, params=None):
 
 
 def load_yaml(yaml_file):
-    if not os.path.exists(yaml_file):
-        print(f"Error: File '{yaml_file}' does not exist")
-        return None
+    """Load a YAML mapping or raise an explicit configuration error."""
+    if not os.path.isfile(yaml_file):
+        raise FileNotFoundError("Configuration file does not exist: {}".format(yaml_file))
     try:
         with open(yaml_file, 'r', encoding='utf-8') as file:
             data = yaml.safe_load(file)
-            return data
     except yaml.YAMLError as exc:
-        print(f"Error: An error occurred while parsing the YAML file: {exc}")
-        return None
-    except Exception as e:
-        print(f"An unknown error occurred: {e}")
-        return None
+        raise ValueError("Cannot parse YAML configuration {}: {}".format(yaml_file, exc)) from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Configuration must be a mapping: {}".format(yaml_file))
+    return data
 
 def get_config_dict(model_args):
     cfg_files = [DEFAULT_CFG]
@@ -155,7 +158,7 @@ def load_data(fname, feature_util_rate=1.0, next_util_rate=1.0):
     if next_util_rate == 0 or (data['num_timesteps'] is not None and data['num_timesteps'] == 0):
         data['next_x'] = np.zeros((data['x'].shape[0], 30, 1))
         data['num_timesteps'] = 0
-        data['m_v'] = 10  # 设置为10，保证模型能够正常运行
+        data['m_v'] = 10  # Preserve the surrogate dimensionality expected by downstream models
         data['m_m'] = 10
         data['m_a'] = 10
     elif data['next_x'] is not None and next_util_rate > 0:
@@ -187,14 +190,14 @@ def sample_data(data, train_ratio=1 / 3, valid_ratio=1 / 3, seed=None, num_sampl
     test_size = round(num_samples * (1 - train_ratio - valid_ratio))
     train_size = num_samples - valid_size - test_size
 
-    # 使用固定种子保证test dataset不变
+    # Use a fixed seed to keep the test partition invariant across runs
     if fix_testset:
-        np.random.seed(42)  # 固定种子用于test
+        np.random.seed(42)  # Fixed seed for test-set selection
         indices = np.arange(num_samples)
         np.random.shuffle(indices)
         test_indices = indices[train_size + valid_size:]
         
-        # train和valid使用新的种子进行shuffle
+        # Shuffle the training and validation partitions with the supplied seed
         np.random.seed(seed)
         remaining_indices = indices[:train_size + valid_size]
         np.random.shuffle(remaining_indices)
@@ -208,7 +211,7 @@ def sample_data(data, train_ratio=1 / 3, valid_ratio=1 / 3, seed=None, num_sampl
         valid_indices = indices[train_size:train_size + valid_size]
         test_indices = indices[train_size + valid_size:]
 
-    # 只对数据部分进行采样，排除元数据
+    # Subsample array-valued data while excluding scalar metadata
     train_data = {key: value[train_indices].squeeze() for key, value in data.items()
                   if isinstance(value, np.ndarray) and value.ndim > 0}
     valid_data = {key: value[valid_indices].squeeze() for key, value in data.items()
@@ -216,7 +219,7 @@ def sample_data(data, train_ratio=1 / 3, valid_ratio=1 / 3, seed=None, num_sampl
     test_data = {key: value[test_indices].squeeze() for key, value in data.items()
                  if isinstance(value, np.ndarray) and value.ndim > 0}
 
-    # 将元数据直接添加到采样数据中
+    # Copy scalar metadata to each data partition
     for key, value in data.items():
         if not (isinstance(value, np.ndarray) and value.ndim > 0) and key != 'n':
             train_data[key] = value
@@ -235,9 +238,9 @@ def convert_next_x_transformer(next_x, data_dict):
     m_m = data_dict['m_m']
     m_a = data_dict['m_a']
 
-    # 处理num_timesteps=0的情况
+    # Represent an empty temporal history as a single feature vector
     if num_timesteps == 0:
-        # 返回一个形状为[batch_size, m_v + m_m + m_a]的张量
+        # Return a tensor of shape [batch_size, m_v + m_m + m_a]
         return next_x.reshape(next_x.shape[0], m_v + m_m + m_a)
 
     print("Converting next_x with num_timesteps:", num_timesteps, "m_v:", m_v, "m_m:", m_m, "m_a:", m_a)
@@ -260,9 +263,9 @@ def convert_next_x_transformer_realworld(next_x, data_dict):
     a = np.zeros((next_x.shape[0], num_timesteps, m_a))
     return np.concatenate((v, m, a), axis=2)
 
-    # 处理num_timesteps=0的情况
+    # Handle an empty temporal history
     # if num_timesteps == 0:
-    #     # 返回一个形状为[batch_size, m_v + m_m + m_a]的张量
+    #     # Return a tensor of shape [batch_size, m_v + m_m + m_a]
     #     return next_x.reshape(next_x.shape[0], m_v + m_m + m_a)
 
     # v = next_x[:, :num_timesteps * m_v].reshape(next_x.shape[0], num_timesteps, m_v)

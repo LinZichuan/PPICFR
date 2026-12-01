@@ -1,35 +1,24 @@
-import numpy as np
-from utils import load_data, sample_data, get_config_dict
 import os
-import sys
+
+import numpy as np
+
+from utils import get_config_dict, load_data, sample_data
 
 
 def evaluate_bin(yf, t, tau_true, tau_pred):
-    # print("yf: ", yf.shape, np.mean(yf), np.std(yf))
     tau_true = tau_true.flatten()
     tau_pred = tau_pred.flatten()
-    print("tau_true: ", tau_true.shape, np.mean(tau_true), np.std(tau_true))
-    print("tau_pred: ", tau_pred.shape, np.mean(tau_pred), np.std(tau_pred))
-    pehe = np.sqrt(np.mean(np.square(tau_pred - tau_true)))  # PEHE error
-    random_pehe = np.sqrt(np.mean(np.square(np.random.uniform(0, 1) - tau_true)))
+    pehe = np.sqrt(np.mean(np.square(tau_pred - tau_true)))
 
     ate_pred = np.mean(tau_pred)
-    atc_pred = np.mean(tau_pred[(1 - t) > 0])
     att_pred = np.mean(tau_pred[t > 0])
-
     att = np.mean(tau_true[t > 0])
     ate = np.mean(tau_true)
 
-    bias_att = np.abs(att_pred - att)  # the error of att
-    bias_ate = np.abs(ate_pred - ate)  # the error of ate
+    bias_att = np.abs(att_pred - att)
+    bias_ate = np.abs(ate_pred - ate)
 
     return {"E_pehe": pehe, "E_att": bias_att, "E_ate": bias_ate, "ate_pred": ate_pred, "ate_true": ate}
-
-
-def load_config(config_path):
-    with open(config_path, 'r') as f:
-        config = yaml.safe_load(f)
-    return config
 
 
 def save_eval_result(result_str, result_file):
@@ -37,12 +26,38 @@ def save_eval_result(result_str, result_file):
         f.write('%s\n' % result_str)
 
 
+def summarize_repetitions(values):
+    """Return mean, sample standard deviation, and standard error."""
+    array = np.asarray(values, dtype=float)
+    if array.size == 0:
+        raise ValueError("Cannot summarize an empty repetition series")
+    mean = float(array.mean())
+    sd = float(array.std(ddof=1)) if array.size > 1 else 0.0
+    se = float(sd / np.sqrt(array.size)) if array.size > 1 else 0.0
+    return mean, sd, se
+
+
+def format_repetition_metric(name, values):
+    mean, sd, se = summarize_repetitions(values)
+    return "{}: mean={:.6f} sd={:.6f} se={:.6f}".format(name, mean, sd, se)
+
+
 def evaluation(model_args):
     cfg = get_config_dict(model_args)
     if not cfg:
         print("No config files found:", model_args["config"])
         exit(1)
-    
+    use_y_scaler = bool(getattr(cfg, 'use_y_scaler', False))
+
+    def effect_truth(split, name):
+        if not use_y_scaler:
+            return split['tau']
+        if 'tau_original' not in split:
+            raise RuntimeError(
+                f"{name} split has no tau_original while use_y_scaler=true; "
+                "refusing to mix normalized truth with original-scale predictions")
+        return split['tau_original']
+
     print("log testing ...")
     print("cfg:{}".format(cfg))
 
@@ -52,11 +67,24 @@ def evaluation(model_args):
     next_util_rate = cfg.next_util_rate
     feature_util_rate = cfg.feature_util_rate
     data_dict = load_data(data_train_path, feature_util_rate, next_util_rate)
+    if use_y_scaler and (data_dict.get('tau_original') is data_dict.get('tau')
+                         or 'y_scaler' not in data_dict):
+        raise RuntimeError(
+            "use_y_scaler=true requires a dataset with both tau_original and y_scaler; "
+            "otherwise predictions and truth are on different scales")
     print("training dataset loading ...done.")
 
     eval_result_txt = "{}/eval_result.txt".format(cfg.pred_output_dir)
     eval_result_summary_txt = "{}/eval_result_summary.txt".format(cfg.pred_output_dir)
     if os.path.exists(eval_result_txt) and os.path.exists(eval_result_summary_txt):
+        with open(eval_result_txt, 'r', errors='ignore') as f:
+            existing = f.read(4096)
+        required_markers = ("truth_scale=", "statistics=mean,sample_sd,standard_error")
+        if not all(marker in existing for marker in required_markers):
+            raise RuntimeError(
+                "Existing eval_result.txt lacks required scale/statistics metadata. "
+                "Remove eval_result.txt and eval_result_summary.txt to recompute the "
+                "evaluation with matched scales and complete dispersion statistics.")
         print(f"Evaluation results already exist for model {cfg.model_name}, skipping evaluation.")
         return
 
@@ -70,6 +98,15 @@ def evaluation(model_args):
     dict_valid_result = np.load(validset_result)
     dict_test_result = np.load(testset_result)
     print("evaluation result loading ...done.")
+
+    if "p_tau" in dict_test_result:
+        for group, results in (("train", dict_train_result), ("valid", dict_valid_result),
+                               ("test", dict_test_result)):
+            actual = int(results["p_tau"].shape[1])
+            if actual != cfg.n_experiments:
+                raise RuntimeError(
+                    "{} predictions contain {} repetitions, but n_experiments={}".format(
+                        group, actual, cfg.n_experiments))
 
     test_eval_result = {"E_pehe": [], "E_att": [], "E_ate": [], "ate_pred": [], "ate_true": [], "key_loss": []}
     train_eval_result = {"E_pehe": [], "E_att": [], "E_ate": [], "ate_pred": [], "ate_true": [], "key_loss": []}
@@ -105,9 +142,9 @@ def evaluation(model_args):
         ycf_valid = valid_data_dict["ycf"]
         ycf_test = test_data_dict["ycf"]
 
-        tau_train = train_data_dict["tau"]
-        tau_valid = valid_data_dict["tau"]
-        tau_test = test_data_dict["tau"]
+        tau_train = effect_truth(train_data_dict, 'train')
+        tau_valid = effect_truth(valid_data_dict, 'valid')
+        tau_test = effect_truth(test_data_dict, 'test')
 
         t_train = train_data_dict["t"]
         t_valid = valid_data_dict["t"]
@@ -138,57 +175,57 @@ def evaluation(model_args):
         valid_eval_result["key_loss"] = dict_valid_result["key_loss"]
 
 
-    result_str = ""
-    res = ""
-    result_str += "----test set----\n"
-    # print("----test set. split line ----")
+    result_lines = [
+        "truth_scale={} statistics=mean,sample_sd,standard_error runs={}".format(
+            'original' if use_y_scaler else 'normalized', cfg.n_experiments),
+        "----test set----",
+    ]
+    summary_parts = []
 
     if "p_ycf" in dict_test_result:
-        try:
-            y_cf_var = np.mean(np.var(dict_test_result["p_ycf"].reshape(-1, dict_test_result["p_ycf"].shape[1]), axis=1))
-            result_str += "y_cf_var: " + str(round(y_cf_var, 6)) + "\n"
-            res += "y_cf_var" + " " + str(round(y_cf_var, 6)) + " "
-            y_f_var = np.mean(np.var(dict_test_result["p_yf"].reshape(-1, dict_test_result["p_yf"].shape[1]), axis=1))
-            result_str += "y_f_var: " + str(round(y_f_var, 6)) + "\n"
-            res += "y_f_var" + " " + str(round(y_f_var, 6)) + " "
-        except:
-            print("variance error")
+        for name, key in (("y_cf_var", "p_ycf"), ("y_f_var", "p_yf")):
+            values = dict_test_result[key]
+            variance = float(np.mean(np.var(values.reshape(-1, values.shape[1]), axis=1)))
+            line = "{}: value={:.6f}".format(name, variance)
+            result_lines.append(line)
+            summary_parts.append(line)
 
-    for k in test_eval_result.keys():
-        if k == "ate_pred" or k == "ate_true":
+    for name, values in test_eval_result.items():
+        if name in ("ate_pred", "ate_true") or len(values) == 0:
             continue
-        val = np.mean(test_eval_result[k])
-        std = np.std(test_eval_result[k]) / np.sqrt(cfg.n_experiments)
-        # print(k + ": %.6f" % val + " +/- %.6f" % std)
-        result_str += str(k) + ": " + str(round(val, 6)) + "+/- " + str(round(std, 6)) + "\n"
-        if k in ["E_pehe", "E_ate"]:
-            res += str(k) + " " + str(round(val, 6)) + " +/- " + str(round(std, 6)) + " "
-        
-        val = np.mean(train_eval_result[k])
-        std = np.std(train_eval_result[k]) / np.sqrt(cfg.n_experiments)
-        result_str += str(k) + ": " + str(round(val, 6)) + "+/- " + str(round(std, 6)) + "\n"
-        if k in ["E_pehe", "E_ate"]:
-            res += str(k + "_in") + " " + str(round(val, 6)) + " +/- " + str(round(std, 6)) + " "
+        line = format_repetition_metric(name, values)
+        result_lines.append(line)
+        if name in ("E_pehe", "E_ate", "key_loss"):
+            summary_parts.append(line)
 
-    print("test_eval_result['ate_pred']: ", test_eval_result["ate_pred"])
-    print("test_eval_result['ate_true']: ", test_eval_result["ate_true"])
-    ate_mse = np.mean(np.square(np.array(test_eval_result["ate_pred"]) - np.array(test_eval_result["ate_true"])))
-    ate_mse_std = np.std(np.square(np.array(test_eval_result["ate_pred"]) - np.array(test_eval_result["ate_true"]))) / np.sqrt(cfg.n_experiments)
-    ate_square_bias = np.square(
-        np.mean(np.array(test_eval_result["ate_pred"]) - np.array(test_eval_result["ate_true"])))
-    ate_variance = np.mean(
-        np.square(np.array(test_eval_result["ate_pred"]) - np.mean(np.array(test_eval_result["ate_pred"]))))
-    
-    # print("ate_mse: ", ate_mse, "ate_square_bias: ", ate_square_bias, "ate_variance: ", ate_variance)
-    res += " ate_mse: " + str(round(ate_mse, 6)) + " +/- " + str(round(ate_mse_std, 6)) + " ate_square_bias: " + str(
-        round(ate_square_bias, 6)) + " ate_variance: " + str(round(ate_variance, 6)) + " key_loss: " + str(
-        round(np.mean(test_eval_result["key_loss"]), 6)) if "key_loss" in test_eval_result else ""
-    result_str += "ate_mse: " + str(round(ate_mse, 6)) + " +/- " + str(round(ate_mse_std, 6)) + " ate_square_bias: " + str(
-        round(ate_square_bias, 6)) + " ate_variance: " + str(round(ate_variance, 6)) + " key_loss: " + str(
-        round(np.mean(test_eval_result["key_loss"]), 6)) if "key_loss" in test_eval_result else "" + "\n"
-    # model_name = "nokl_" + model_name
+    result_lines.append("----train set----")
+    for name, values in train_eval_result.items():
+        if name in ("ate_pred", "ate_true") or len(values) == 0:
+            continue
+        line = format_repetition_metric(name, values)
+        result_lines.append(line)
+        if name in ("E_pehe", "E_ate", "key_loss"):
+            summary_parts.append(format_repetition_metric(name + "_in", values))
+
+    ate_pred = np.asarray(test_eval_result["ate_pred"], dtype=float)
+    ate_true = np.asarray(test_eval_result["ate_true"], dtype=float)
+    if ate_pred.size == 0 or ate_true.size == 0:
+        raise RuntimeError("Evaluation requires one ATE prediction and target per repetition")
+    ate_mse_line = format_repetition_metric("ate_mse", np.square(ate_pred - ate_true))
+    result_lines.append(ate_mse_line)
+    summary_parts.append(ate_mse_line)
+
+    diagnostics = {
+        "ate_square_bias": float(np.square(np.mean(ate_pred - ate_true))),
+        "ate_variance": float(np.mean(np.square(ate_pred - np.mean(ate_pred)))),
+    }
+    for name, value in diagnostics.items():
+        line = "{}: value={:.6f}".format(name, value)
+        result_lines.append(line)
+        summary_parts.append(line)
+
+    res = " ".join(summary_parts)
     print("res: ", res)
-    save_eval_result("{} {}".format(cfg.model_name, result_str), eval_result_txt)
-
+    save_eval_result("{} {}".format(cfg.model_name, "\n".join(result_lines)), eval_result_txt)
     save_eval_result("{} {}".format(cfg.model_name, res), eval_result_summary_txt)
     print("done.")

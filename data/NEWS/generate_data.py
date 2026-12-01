@@ -14,7 +14,7 @@ np.random.seed(seed)
 T = 60
 noise_scale = 1.0
 data_size = 5000
-normalize = True  # 开启归一化
+normalize = True  # Enable outcome normalization
 x_t0 = False
 surrogate_dim = 10
 

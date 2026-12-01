@@ -15,51 +15,45 @@ import logging
 import sys, os, shutil
 import time
 from pathlib import Path
-import traceback, warnings
+import warnings
 import random
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
 from collections import defaultdict
 
-try:
-    from model.models import ShareNetwork, PrpsyNetwork, Mu1Network, Mu0Network, TauNetwork, PIPCFR, DRCFR, PrpsyNetworkTrainer
-    from model.models import TransformerNetwork, PIPCFR_on_DRCFR
-    from model.dataset import ESXDataset
-    from model.util import wasserstein_torch, mmd2_torch
-except:
-    print("Import model or utils error")
+from model.layers import ShareNetwork, PrpsyNetwork, Mu1Network, Mu0Network, TauNetwork, TransformerNetwork
+from model.ppicfr import PPICFR, PPICFR_on_DRCFR
+from model.baselines import DRCFR, PrpsyNetworkTrainer
+from model.dataset import ESXDataset
+from model.util import wasserstein_torch, mmd2_torch
 
 from utils import seed_torch, get_logger, get_config_dict, load_data, sample_data, convert_next_x_transformer, get_sample_weight
 from utils import convert_next_x_transformer_realworld
 
-# dependencies for Meta Learner 
+# Optional dependencies for meta-learners.
 try:
     from sklearn.linear_model import LogisticRegression, Lasso
     from xgboost import XGBRegressor
-    from sklearn.neural_network import MLPRegressor 
+    from sklearn.neural_network import MLPRegressor
     from causalml.inference.meta import BaseXRegressor, BaseDRRegressor, BaseRRegressor
     from causalml.inference.tree import CausalRandomForestRegressor
-except:
-    print("Import causalml error")
+except ImportError as exc:
+    print(f"Optional meta-learner dependencies unavailable: {exc}")
 
-# dependencies for Pairnet
+# Optional dependencies for PairNet.
 try:
     from catenets.models.jax import TARNet
     from catenets.models.jax import PairNet
     from catenets.datasets.torch_dataset import PairDataset
-except Exception as e:
-    print(f"Import pairnet error: {e}")
-    # traceback.print_exc()
+except ImportError as exc:
+    print(f"Optional PairNet dependencies unavailable: {exc}")
 
-# exit(1)
-
-# dependencies for ESCFR
+# Optional dependencies for ESCFR.
 try:
     import ot
     from ot4tee.escfr import EscfrEstimator
     from ot4tee.data_processor import Escfr_ESXDataset
-except Exception as e:
-    print(f"Import pairnet error: {e}")
-    # traceback.print_exc()
+except ImportError as exc:
+    print(f"Optional ESCFR dependencies unavailable: {exc}")
 
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 logging.basicConfig(level=logging.DEBUG, format=LOG_FORMAT)
@@ -131,11 +125,17 @@ def cal_total_loss(inputs, next_inputs, t_labels, y_labels, model, cfg, eff_tau=
                     loss_mse(all_mu0_logit[~t_labels.bool()], y_labels[~t_labels.bool()]) * torch.tensor(
                 1 / (2 * (1 - p_t))))
     elif 'drcfr' in cfg.teacher_model_name:
-        w_t = t_labels * (1 + p_t / (1 - p_t)) * ((1 - all_p_prpsy_nograd) / all_p_prpsy_nograd)
-        w_c = (1 - t_labels) / (1 + (1 - p_t) / p_t) * (all_p_prpsy_nograd / (1 - all_p_prpsy_nograd))
-        sample_weight = w_t + w_c
+        # BCELoss requires inputs in [0, 1]; its CUDA kernel raises a device-side
+        # assertion otherwise. The PIPCFR outputs all_mu1/all_mu0 are unbounded
+        # regression values, so they must be clamped before evaluating this loss.
+        # Clamp propensities to the open unit interval to keep w_t/w_c finite.
+        # These operations are identity mappings for values already in range.
+        prop = all_p_prpsy_nograd.clamp(1e-6, 1 - 1e-6)
+        w_t = t_labels * (1 + p_t / (1 - p_t)) * ((1 - prop) / prop)
+        w_c = (1 - t_labels) / (1 + (1 - p_t) / p_t) * (prop / (1 - prop))
+        sample_weight = (w_t + w_c).clamp(min=0)
         loss_w_fn = nn.BCELoss(weight=sample_weight)
-        all_y_logit = all_mu1_logit * t_labels + all_mu0_logit * (1 - t_labels)
+        all_y_logit = (all_mu1_logit * t_labels + all_mu0_logit * (1 - t_labels)).clamp(0, 1)
         all_y_loss = cfg.all_y_w * loss_w_fn(all_y_logit, y_labels)
     else:
         all_y_loss = cfg.all_y_w * (
@@ -148,7 +148,7 @@ def cal_total_loss(inputs, next_inputs, t_labels, y_labels, model, cfg, eff_tau=
             (1 - all_p_prpsy.detach()) * (torch.log(1 - all_p_prpsy.detach()) - torch.log(1 - p_prpsy))
         ))
 
-    if 'pipcfr' in cfg.model_name:
+    if 'ppicfr' in cfg.model_name:
         total_loss = prpsy_loss + tr_loss + cr_loss + all_y_loss + hs_kl_loss + all_prpsy_loss \
         + counter_factaul_loss + align_loss
         if 'cfrnet' in cfg.teacher_model_name or 'drcfr' in cfg.teacher_model_name:
@@ -233,16 +233,16 @@ def cal_total_loss(inputs, next_inputs, t_labels, y_labels, model, cfg, eff_tau=
         # print("p_ycf_np:", p_ycf_np[:10])
 
         print(model.y_scaler)
-        # 反归一化预测结果
+        # Transform predictions back to the original outcome scale
         p_yf_original = torch.from_numpy(model.y_scaler.inverse_transform(p_yf_np)).float().to(model.device)
         p_ycf_original = torch.from_numpy(model.y_scaler.inverse_transform(p_ycf_np)).float().to(model.device)
         p_h1_original = torch.from_numpy(model.y_scaler.inverse_transform(p_h1_np)).float().to(model.device)
         p_h0_original = torch.from_numpy(model.y_scaler.inverse_transform(p_h0_np)).float().to(model.device)
 
-        # 重新计算tau
+        # Recompute treatment-effect estimates on the original outcome scale
         p_tau_original = p_h1_original - p_h0_original
 
-        # 用于计算metrics的变量使用反归一化后的结果
+        # Evaluate all metrics using predictions on the original outcome scale
         p_tau_for_metrics = p_tau_original
         p_yf_for_metrics = p_yf_original
         p_ycf_for_metrics = p_ycf_original
@@ -252,7 +252,7 @@ def cal_total_loss(inputs, next_inputs, t_labels, y_labels, model, cfg, eff_tau=
         # print("p_ycf_for_metrics: ", p_ycf_for_metrics[:10])
         print("eff_tau: ", eff_tau[:10])
 
-        # 反归一化 all_p_mu1 和 all_p_mu0
+        # Transform all_p_mu1 and all_p_mu0 back to the original outcome scale
         all_p_mu1_np = all_p_mu1.cpu().detach().numpy()
         all_p_mu0_np = all_p_mu0.cpu().detach().numpy()
         all_p_mu1_original = torch.from_numpy(model.y_scaler.inverse_transform(all_p_mu1_np)).float().to(model.device)
@@ -296,8 +296,14 @@ def evalWithData(group_name, model, writer, cfg, x, next_x, yf, t, eff_tau=None)
     if eff_tau is not None:
         eff_tau = torch.from_numpy(eff_tau).float().reshape((-1, 1)).to(model.device)
     writer_flag = not writer is None
-    dict_result = cal_total_loss(x, next_x, t, yf, model, cfg, eff_tau=eff_tau, valid_stage=True)
-    
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            dict_result = cal_total_loss(x, next_x, t, yf, model, cfg, eff_tau=eff_tau, valid_stage=True)
+    finally:
+        model.train(was_training)
+
     return dict_result
 
 
@@ -324,7 +330,7 @@ def train(data_dict, device, cfg):
     print(y_scaler)
     use_transformer = cfg.use_transformer
     prpsy_indep = cfg.prpsy_indep
-    if 'pipcfr' in cfg.model_name:
+    if 'ppicfr' in cfg.model_name:
         if 'dragonnet' in cfg.teacher_model_name:
             prpsy_indep = False
         else:
@@ -456,12 +462,12 @@ def train(data_dict, device, cfg):
         if 'crf' in cfg.model_name:
             
             params = dict(
-                criterion=cfg.crf_criterion,  # 损失函数类型, 'causal_mse' 'standard_mse' or 't_test'
-                control_name=0,  # 控制组名称
-                min_samples_leaf=cfg.min_samples_leaf,  # 叶节点最小样本数
-                groups_penalty=cfg.groups_penalty,  # 组间差异惩罚系数,用于平衡组间差异
-                groups_cnt=cfg.groups_cnt,  # 是否计算组数,用于评估组间差异
-                max_depth=cfg.max_depth  # 树的最大深度
+                criterion=cfg.crf_criterion,  # Objective: 'causal_mse', 'standard_mse', or 't_test'
+                control_name=0,  # Identifier of the control group
+                min_samples_leaf=cfg.min_samples_leaf,  # Minimum number of samples per leaf
+                groups_penalty=cfg.groups_penalty,  # Penalty coefficient for between-group heterogeneity
+                groups_cnt=cfg.groups_cnt,  # Whether to report group counts for heterogeneity assessment
+                max_depth=cfg.max_depth  # Maximum tree depth
             )
             cforest = CausalRandomForestRegressor(**params)
             cforest.fit(X=x_train, 
@@ -545,14 +551,14 @@ def train(data_dict, device, cfg):
 
         if 'drcfr' in cfg.model_name:
             print("Start training DRCFR...")
-            # 创建DRCFR模型
+            # Initialize the DRCFR model
             model = DRCFR(input_dim=data_dict['dim'], 
                         share_dim=cfg.share_dim,
                         base_dim=cfg.base_dim,
                         cfg=cfg,
                         device=device)
             
-            # 如果使用y_scaler,将其添加到模型中
+            # Attach the outcome scaler when normalized outcomes are used
             if hasattr(cfg, 'use_y_scaler') and cfg.use_y_scaler: 
                 model.y_scaler = data_dict['y_scaler']
 
@@ -561,7 +567,7 @@ def train(data_dict, device, cfg):
             else:
                 optimizer = optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.l2)
             
-            # 存储每个实验的预测结果
+            # Allocate prediction storage for the current experimental repetition
             iexp_p_prpsy = {"train": [None], "valid": [None], "test": [None]}
             iexp_p_yf = {"train": [None], "valid": [None], "test": [None]}
             iexp_p_ycf = {"train": [None], "valid": [None], "test": [None]}
@@ -602,7 +608,7 @@ def train(data_dict, device, cfg):
                     
                     p_prpsy_logit, p_prpsy, p_mu1, p_mu0, p_tau, p_yf, p_ycf, gamma, delta, upsilon = model(inputs)
                     
-                    # 计算损失
+                    # Compute the weighted training objective
                     prpsy_loss = cfg.prpsy_w * loss_w_with_logit_fn(p_prpsy_logit, t_labels)
                     h1_loss = cfg.h1_w * loss_mse(p_mu1[t_labels.bool()], y_labels[t_labels.bool()])
                     h0_loss = cfg.h0_w * loss_mse(p_mu0[~t_labels.bool()], y_labels[~t_labels.bool()])
@@ -614,11 +620,11 @@ def train(data_dict, device, cfg):
 
                     train_step += 1
                     
-                    # 按照train_step进行评估
+                    # Evaluate at the configured training-step interval
                     if (train_step + 1) % cfg.eval_step == 0:
                         model.eval()
                         with torch.no_grad():
-                            # 验证集评估
+                            # Define the evaluation and prediction-storage routine
                             def eval_and_store_predictions(data, data_name, tau_original=None):
                                 """Evaluate model and store predictions"""
                                 p_prpsy_logit, p_prpsy, p_mu1, p_mu0, p_tau, p_yf, p_ycf, _, _, _ = model(torch.from_numpy(data).float().to(device))
@@ -659,17 +665,17 @@ def train(data_dict, device, cfg):
                                 
                                 iexp_p_prpsy[data_name][0] = p_prpsy.cpu().detach().numpy()
                             
-                            # 验证集评估
+                            # Evaluate the validation partition
                             eval_and_store_predictions(x_valid, "valid")
                             
-                            # 测试集评估
+                            # Evaluate the test partition
                             eval_and_store_predictions(x_test, "test", tau_test_original if cfg.use_y_scaler else tau_test)
                             
-                            # 训练集评估（如果需要）
+                            # Evaluate the training partition when verbose reporting is enabled
                             if cfg.verbose > 0:
                                 eval_and_store_predictions(x_train, "train", tau_train_original if cfg.use_y_scaler else tau_train)
 
-            # 保存每个实验的结果
+            # Store the results of the current experimental repetition
             if cfg.verbose > 0:
                 group_list = ["train", "test", "valid"]
             else:
@@ -854,40 +860,40 @@ def train(data_dict, device, cfg):
 
             def create_matched_dataset(x_train, t_train, t_pred, yf_train):
                 """
-                创建匹配后的新数据集
+                Construct a propensity-score-matched dataset.
                 Args:
-                    x_train: 原始特征数据 (numpy array)
-                    t_train: 原始处理分配 (numpy array, 0/1)
-                    t_pred: 预测的倾向得分 (numpy array)
-                    yf_train: 实际观察结果 (numpy array)
+                    x_train: Observed covariates (numpy array).
+                    t_train: Observed binary treatment assignments (numpy array).
+                    t_pred: Estimated propensity scores (numpy array).
+                    yf_train: Observed factual outcomes (numpy array).
                 Returns:
-                    x_new, t_new, yf_new: 匹配后的新数据集
+                    x_new, t_new, yf_new: Matched covariates, treatments, and outcomes.
                 """
-                # 将数据转换为numpy数组（如果输入是torch.Tensor）
+                # Convert tensor inputs to numpy arrays
                 t_train = np.asarray(t_train)
                 t_pred = np.asarray(t_pred)
                 
-                # 分离处理组和对照组
+                # Separate treated and control samples
                 mask_t0 = (t_train == 0)
                 mask_t1 = (t_train == 1)
                 
-                # 获取各组的索引和倾向得分
+                # Extract group-specific indices and propensity scores
                 indices_t0 = np.where(mask_t0)[0]
                 indices_t1 = np.where(mask_t1)[0]
                 tp_t0 = t_pred[indices_t0]
                 tp_t1 = t_pred[indices_t1]
                 
-                # 准备存储新数据集
+                # Allocate storage for the matched dataset
                 x_new = []
                 t_new = []
                 yf_new = []
                 
-                # 遍历所有样本
+                # Find one nearest-neighbor match for every observed sample
                 for i in range(len(x_train)):
                     current_t = t_train[i]
                     current_tp = t_pred[i]
                     
-                    # 根据当前样本的t值选择搜索范围
+                    # Search for matches in the opposite treatment group
                     if current_t == 0:
                         search_tp = tp_t1
                         search_indices = indices_t1
@@ -895,12 +901,12 @@ def train(data_dict, device, cfg):
                         search_tp = tp_t0
                         search_indices = indices_t0
                     
-                    # 找到最接近的倾向得分索引
+                    # Select the sample with the closest propensity score
                     distances = np.abs(search_tp - current_tp)
                     closest_idx = np.argmin(distances)
                     j = search_indices[closest_idx]
                     
-                    # 添加当前样本i和匹配样本j
+                    # Append the observed sample i and its matched sample j
                     x_new.append(x_train[i])
                     t_new.append(current_t)
                     yf_new.append(yf_train[i])
@@ -909,7 +915,7 @@ def train(data_dict, device, cfg):
                     t_new.append(t_train[j])
                     yf_new.append(yf_train[j])
                 
-                # 转换为numpy数组
+                # Return the matched samples as numpy arrays
                 return np.array(x_new), np.array(t_new), np.array(yf_new)
 
             x_train, t_train, yf_train = create_matched_dataset(
@@ -988,7 +994,7 @@ def train(data_dict, device, cfg):
                                                     num_layers=cfg.num_layers, hidden_dim=cfg.hidden_dim,
                                                     output_dim=base_dim, dropout=cfg.do_rate, device=device)
             elif use_transformer and data_dict['num_timesteps'] == 0:
-                # 当num_timesteps=0时，使用一个简单的线性层
+                # Use a feed-forward encoder when no temporal history is available
                 m_v = data_dict['m_v']
                 m_m = data_dict['m_m']
                 m_a = data_dict['m_a']
@@ -998,14 +1004,14 @@ def train(data_dict, device, cfg):
                 next_shareNetwork = ShareNetwork(input_dim=next_x_dim, share_dim=share_dim, base_dim=base_dim, cfg=cfg,
                                                 device=device)
 
-            hs_mu1_network = Mu1Network(base_dim, cfg=cfg)  # 只包含next_x信息
-            hs_mu0_network = Mu0Network(base_dim, cfg=cfg)  # 只包含next_x信息
+            hs_mu1_network = Mu1Network(base_dim, cfg=cfg)  # Encode next_x only
+            hs_mu0_network = Mu0Network(base_dim, cfg=cfg)  # Encode next_x only
 
-            all_mu1_network = Mu1Network(2 * base_dim, cfg=cfg)  # 包含x和next_x信息
-            all_mu0_network = Mu0Network(2 * base_dim, cfg=cfg)  # 包含x和next_x信息
+            all_mu1_network = Mu1Network(2 * base_dim, cfg=cfg)  # Encode both x and next_x
+            all_mu0_network = Mu0Network(2 * base_dim, cfg=cfg)  # Encode both x and next_x
             # all_mu1_network = Mu1Network(base_dim, cfg=cfg)
             # all_mu0_network = Mu0Network(base_dim, cfg=cfg)
-            all_prpsy_network = PrpsyNetwork(2 * base_dim, cfg=cfg)  # 包含x和next_x信息
+            all_prpsy_network = PrpsyNetwork(2 * base_dim, cfg=cfg)  # Encode both x and next_x
             freeze_all_prpsy_network = PrpsyNetwork(2 * base_dim, cfg=cfg)
 
             if 'drcfr' in cfg.teacher_model_name:
@@ -1015,11 +1021,11 @@ def train(data_dict, device, cfg):
                                     cfg=cfg,
                                     device=device,
                                     next_dim=cfg.base_dim)
-                model = PIPCFR_on_DRCFR(prpsy_network, mu1_network, mu0_network, shareNetwork, drcfr_model,
+                model = PPICFR_on_DRCFR(prpsy_network, mu1_network, mu0_network, shareNetwork, drcfr_model,
                                         next_shareNetwork, all_prpsy_network, hs_mu1_network, hs_mu0_network, 
                                         device, freeze_all_prpsy_network=freeze_all_prpsy_network, prpsy_shareNetwork=prpsy_shareNetwork, y_scaler=y_scaler)
             else:
-                model = PIPCFR(prpsy_network, mu1_network, mu0_network, tau_network, shareNetwork, notshareNetwork,
+                model = PPICFR(prpsy_network, mu1_network, mu0_network, tau_network, shareNetwork, notshareNetwork,
                                     next_shareNetwork, hs_mu1_network, hs_mu0_network, all_mu1_network, all_mu0_network,
                                     all_prpsy_network,
                                     cfg, device, tarreg=cfg.tarreg,
@@ -1037,7 +1043,7 @@ def train(data_dict, device, cfg):
         ''' Build dataloader '''
         dataset = ESXDataset(x_train, next_x_train, yf_train, t_train)
         train_loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True)
-        # 打印训练数据集的大小
+        # Report the training-set size and mini-batch count
         logger.info(f"number of training sumaples: {len(dataset)}")
         logger.info(f"batch size: {batch_size}")
         logger.info(f"number of batches: {len(train_loader)}")
@@ -1062,6 +1068,7 @@ def train(data_dict, device, cfg):
                 y_labels = torch.unsqueeze(y_labels.to(device), 1)
 
                 try:
+                    optimizer.zero_grad(set_to_none=True)
                     total_loss = cal_total_loss(inputs, next_inputs, t_labels, y_labels, model, cfg)
                     t1 = time.time()
 
@@ -1073,16 +1080,14 @@ def train(data_dict, device, cfg):
 
                     optimizer.step()
 
-                    if 'pipcfr' in cfg.model_name:
+                    if 'ppicfr' in cfg.model_name:
                         model.freeze_all_prpsy_network.load_state_dict(model.all_prpsy_network.state_dict())
 
-                except Exception as e:
-                    logging.info("error message:{}".format(e))
-                    logging.info('traceback.format_exc():\n%s' % traceback.format_exc())
-                    logging.error("there something wrong when calculating loss.")
-
-                    logger.info(f"update gradient: {time.time()-t1}")
-                    t1 = time.time()
+                except Exception:
+                    logging.exception(
+                        "Training batch failed at repetition %d, epoch %d, step %d",
+                        i_exp, epoch, train_step)
+                    raise
 
                 if (train_step + 1) % eval_step == 0:
                     valid_dict_result = evalWithData("valid_pred_result", model, writer, cfg, x_valid,
@@ -1109,13 +1114,14 @@ def train(data_dict, device, cfg):
                         train_dict_result = evalWithData("train_pred_result", model, writer, cfg,
                                                             x_train, next_x_train, yf_train, t_train, tau_train_original if cfg.use_y_scaler else tau_train)
 
-                    # 使用PEHE选择最佳模型
+                    # Select checkpoints using the configured validation criterion
                     if valid_metrics_val < min_metrics:
                         min_metrics = valid_metrics_val
                         logging.info(
-                            f'change output value ... i_exp:{i_exp},epochs:{epoch}, train_step:{train_step}, min_metrics:{min_metrics}, key_loss:{key_loss}')
+                            f'Checkpoint updated: repetition={i_exp}, epoch={epoch}, train_step={train_step}, '
+                            f'validation_metric={min_metrics}, training_objective={key_loss}')
 
-                        # 立即转换为numpy并释放GPU内存
+                        # Retain host-side predictions and release the validation result tensors
                         iexp_p_prpsy["valid"][0] = valid_dict_result["p_prpsy"]
                         iexp_p_yf["valid"][0] = valid_dict_result["p_yf"]
                         iexp_p_ycf["valid"][0] = valid_dict_result["p_ycf"]
@@ -1123,7 +1129,7 @@ def train(data_dict, device, cfg):
                         iexp_losses["valid"][0] = valid_dict_result["loss"]
                         iexp_key_loss["valid"][0] = valid_dict_result["key_loss"]
 
-                        # 清理valid_dict_result
+                        # Release references to the validation result dictionary
                         del valid_dict_result
                         torch.cuda.empty_cache()
 
@@ -1190,7 +1196,7 @@ def train(data_dict, device, cfg):
                      p_ycf=all_p_ycf, p_tau=all_p_tau, loss=all_losses, key_loss=all_key_loss)
             logging.info("saving predict result as a file: {}...done".format(npz_file_path))
 
-        # 清理显存
+        # Release model references and cached GPU memory
         if writer is not None:
             writer.close()
         del model
